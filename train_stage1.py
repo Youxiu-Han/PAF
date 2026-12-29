@@ -75,14 +75,14 @@ def main():
     parser.add_argument('--arch', default='wideresnet', type=str,
                         choices=['wideresnet'],
                         help='dataset name')
-    parser.add_argument('--total-steps', default=2**20, type=int,
+    parser.add_argument('--total-steps', default=50000, type=int,
                         help='number of total steps to run')
-    parser.add_argument('--eval-step', default=1024, type=int,
-                        help='number of eval steps to run')
+    parser.add_argument('--eval-step', default=1000, type=int,
+                        help='training steps between evaluations')
     parser.add_argument('--start-epoch', default=0, type=int,
                         help='manual epoch number (useful on restarts)')
     parser.add_argument('--batch-size', default=64, type=int,
-                        help='train batchsize')
+                        help='labeled batch size')
     parser.add_argument('--lr', '--learning-rate', default=0.03, type=float,
                         help='initial learning rate')
     parser.add_argument('--warmup', default=0, type=float,
@@ -91,8 +91,8 @@ def main():
                         help='weight decay')
     parser.add_argument('--nesterov', action='store_true', default=True,
                         help='use nesterov momentum')
-    parser.add_argument('--mu', default=7, type=int,
-                        help='coefficient of unlabeled batch size')
+    parser.add_argument('--mu', default=2, type=int,
+                        help='unlabeled-to-labeled batch size ratio per training branch')
     parser.add_argument('--lambda-u', default=1, type=float,
                         help='coefficient of unlabeled loss')
     parser.add_argument('--T', default=1, type=float,
@@ -183,7 +183,7 @@ def main():
 
     udst_rotnet_loader = DataLoader(
         udst_rotnet,
-        batch_size=args.batch_size,
+        batch_size=args.batch_size * args.mu,
         shuffle=True,
         num_workers=args.num_workers,
         drop_last=True)
@@ -253,9 +253,10 @@ def train_stage1(args, labeled_trainloader, unlabeled_trainloader, val_loader, t
         model.train()
         rotnet_head.train()
 
+        steps_this_epoch = min(args.eval_step, args.total_steps - epoch * args.eval_step)
         if not args.no_progress:
-            p_bar = tqdm(range(args.eval_step))
-        for batch_idx in range(args.eval_step):
+            p_bar = tqdm(range(steps_this_epoch))
+        for batch_idx in range(steps_this_epoch):
             try:
                 inputs_x, targets_x, index_x = next(labeled_iter)
             except:
@@ -320,7 +321,7 @@ def train_stage1(args, labeled_trainloader, unlabeled_trainloader, val_loader, t
                     epoch=epoch + 1,
                     epochs=args.epochs,
                     batch=batch_idx + 1,    
-                    iter=args.eval_step,
+                    iter=steps_this_epoch,
                     lr=scheduler.get_last_lr()[0],
                     data=data_time.avg,
                     bt=batch_time.avg,
