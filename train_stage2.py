@@ -2,7 +2,6 @@ import argparse
 import logging
 import math
 import random
-import shutil
 import time
 from copy import deepcopy
 
@@ -24,16 +23,11 @@ from models.ema import ModelEMA
 import os
 
 logger = logging.getLogger(__name__)
-best_acc = 0
-best_acc_val = 0
 
 
-def save_checkpoint(state, is_best, checkpoint, filename='checkpoint.pth.tar'):
+def save_checkpoint(state, checkpoint, filename='checkpoint.pth.tar'):
     filepath = os.path.join(checkpoint, filename)
     torch.save(state, filepath)
-    if is_best:
-        shutil.copyfile(filepath, os.path.join(checkpoint,
-                                               'model_best.pth.tar'))
 
 
 def set_seed(args):
@@ -268,7 +262,6 @@ def train_stage2(args, labeled_trainloader, unlabeled_trainloader, val_loader, t
                  model, rotnet_head, rot_proj, cons_proj, ema_model):
 
 
-    global best_acc, best_acc_val
     val_accs = []
     test_accs = []
     end = time.time()
@@ -435,11 +428,6 @@ def train_stage2(args, labeled_trainloader, unlabeled_trainloader, val_loader, t
         args.writer.add_scalar('val/1.val_acc', val_acc, epoch)
         args.writer.add_scalar('val/2.val_loss', val_loss, epoch)
 
-        best_acc_val = max(val_acc, best_acc_val)
-
-        is_best = test_acc > best_acc
-        best_acc = max(test_acc, best_acc)
-
         model_to_save = model.module if hasattr(model, "module") else model
         save_checkpoint({
             'epoch': epoch + 1,
@@ -449,14 +437,12 @@ def train_stage2(args, labeled_trainloader, unlabeled_trainloader, val_loader, t
             'rot_proj_state_dict': rot_proj.state_dict(),
             'cons_proj_state_dict': cons_proj.state_dict(),
             'acc': test_acc,
-            'best_acc': best_acc,
             'optimizer': optimizer.state_dict(),
             'scheduler': scheduler.state_dict(),
-        }, is_best, args.out)
+        }, args.out)
 
         test_accs.append(test_acc)
         val_accs.append(val_acc)
-        logger.info('Best top-1 acc(test): {:.2f} | acc(val): {:.2f}'.format(best_acc, best_acc_val))
         logger.info('Mean top-1 acc(test): {:.2f} | acc(val): {:.2f}\n'.format(
             np.mean(test_accs[-20:]), np.mean(val_accs[-20:])))
 
