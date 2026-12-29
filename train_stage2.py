@@ -67,6 +67,8 @@ def main():
     parser.add_argument('--dataset', default='cifar10', type=str,
                         choices=['cifar10', 'cifar100', 'tinyimagenet'],
                         help='dataset name')
+    parser.add_argument('--data-root', default='./data',
+                        help='root directory containing the dataset')
     parser.add_argument('--num-labeled', type=int, default=400,
                         help='number of labeled data per class')
     parser.add_argument('--num-val', type=int, default=20,
@@ -85,7 +87,7 @@ def main():
     parser.add_argument('--start-epoch', default=0, type=int,
                         help='manual epoch number (useful on restarts)')
     parser.add_argument('--batch-size', default=64, type=int,
-                        help='labeled batch size')
+                        help='batch size for labeled samples and rotation inputs')
     parser.add_argument('--lr', '--learning-rate', default=0.03, type=float,
                         help='initial learning rate')
     parser.add_argument('--warmup', default=0, type=float,
@@ -95,7 +97,7 @@ def main():
     parser.add_argument('--nesterov', action='store_true', default=True,
                         help='use nesterov momentum')
     parser.add_argument('--mu', default=2, type=int,
-                        help='unlabeled-to-labeled batch size ratio per training branch')
+                        help='pseudo-label batch size as a multiple of --batch-size')
     parser.add_argument('--lambda-u', default=1, type=float,
                         help='coefficient of unlabeled loss')
     parser.add_argument('--T', default=1, type=float,
@@ -186,7 +188,8 @@ def main():
         )
         return model, rotnet_head, rot_proj, cons_proj
 
-    labeled_dataset, unlabeled_dataset, val_dataset, test_dataset = DATASET_GETTERS_MISMATCH[args.dataset](args)
+    labeled_dataset, unlabeled_dataset, val_dataset, test_dataset = DATASET_GETTERS_MISMATCH[args.dataset](
+        args, args.data_root)
 
     udst_rotnet = deepcopy(unlabeled_dataset)
     udst_rotnet.transform = labeled_dataset.transform
@@ -215,7 +218,7 @@ def main():
 
     udst_rotnet_loader = DataLoader(
         udst_rotnet,
-        batch_size=args.batch_size * args.mu,
+        batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
         drop_last=True)

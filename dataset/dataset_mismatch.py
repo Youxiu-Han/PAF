@@ -18,7 +18,7 @@ cifar100_std = (0.2675, 0.2565, 0.2761)
 normal_mean = (0.5, 0.5, 0.5)
 normal_std = (0.5, 0.5, 0.5)
 
-def get_cifar(args, root_path, data_path):
+def get_cifar(args, root_path):
 
     if args.dataset == 'cifar10':
         base_dataset = datasets.CIFAR10(root_path, train=True, download=False)
@@ -276,7 +276,7 @@ class TinyImageFolderSS(data.Dataset):
     def __len__(self):
         return len(self.imgs)
 
-def get_tinyimagenet(args, root_path, data_path):
+def get_tinyimagenet(args, root_path):
 
     mean = normal_mean
     std = normal_std
