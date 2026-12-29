@@ -124,6 +124,8 @@ def main():
                         help='every K epoch to filter in distribution unlabeled data')
 
     args = parser.parse_args()
+    if args.filter_every_epoch <= 0 or args.mu <= 0:
+        parser.error('--filter-every-epoch and --mu must be positive')
 
     if args.seed is not None:
         set_seed(args)
@@ -209,13 +211,6 @@ def main():
         num_workers=args.num_workers,
         drop_last=True)
 
-    unlabeled_trainloader = DataLoader(
-        unlabeled_dataset,
-        batch_size=args.batch_size * args.mu,
-        shuffle=True,
-        num_workers=args.num_workers,
-        drop_last=True)
-
     udst_rotnet_loader = DataLoader(
         udst_rotnet,
         batch_size=args.batch_size,
@@ -255,12 +250,12 @@ def main():
             ema_model.ema.load_state_dict(checkpoint['ema_state_dict'])
         logger.info("==> Stage1 checkpoint loaded successfully")
 
-    train_stage2(args, labeled_trainloader, unlabeled_trainloader, val_loader, test_loader, 
+    train_stage2(args, labeled_trainloader, val_loader, test_loader,
                  udst_rotnet_loader, udst_eval_loader, unlabeled_dataset,
                  model, rotnet_head, rot_proj, cons_proj, ema_model)
 
 
-def train_stage2(args, labeled_trainloader, unlabeled_trainloader, val_loader, test_loader, 
+def train_stage2(args, labeled_trainloader, val_loader, test_loader,
                  udst_rotnet_loader, udst_eval_loader, unlabeled_dataset,
                  model, rotnet_head, rot_proj, cons_proj, ema_model):
 
@@ -280,7 +275,7 @@ def train_stage2(args, labeled_trainloader, unlabeled_trainloader, val_loader, t
     scheduler = get_cosine_schedule_with_warmup(optimizer, args.warmup, args.total_steps)
 
     labeled_iter = iter(labeled_trainloader)
-    unlabeled_iter = iter(unlabeled_trainloader)
+    unlabeled_iter = None
     rotnet_iter = iter(udst_rotnet_loader)
 
     for epoch in range(args.start_epoch, args.epochs):
@@ -291,16 +286,22 @@ def train_stage2(args, labeled_trainloader, unlabeled_trainloader, val_loader, t
         losses_u = AverageMeter()
         losses_r = AverageMeter()
 
-        # clean unlabeled data periodically for consistency constraint loss
-        if epoch % args.filter_every_epoch == 0:
-            in_dist_idxs = filter_ood(args, udst_eval_loader, model)
-            in_dist_unlabeled_dataset = Subset(unlabeled_dataset, in_dist_idxs)
-            unlabeled_trainloader = DataLoader(
-                in_dist_unlabeled_dataset,
-                batch_size=args.batch_size * args.mu,
-                shuffle=True,
-                num_workers=args.num_workers,
-                drop_last=True)
+        # Always filter before the first update, including nonzero start epochs.
+        if epoch == args.start_epoch or epoch % args.filter_every_epoch == 0:
+            in_dist_idxs = filter_ood(args, udst_eval_loader, model, cons_proj)
+            if in_dist_idxs:
+                subset = Subset(unlabeled_dataset, in_dist_idxs)
+                unlabeled_trainloader = DataLoader(
+                    subset,
+                    batch_size=min(args.batch_size * args.mu, len(subset)),
+                    shuffle=True,
+                    num_workers=args.num_workers,
+                    drop_last=True)
+                unlabeled_iter = iter(unlabeled_trainloader)
+            else:
+                logger.warning('PAF retained no samples. Skipping pseudo-label and '
+                               'consistency losses until the next filter pass.')
+                unlabeled_iter = None
 
         model.train()
         rotnet_head.train()
@@ -313,19 +314,20 @@ def train_stage2(args, labeled_trainloader, unlabeled_trainloader, val_loader, t
         for batch_idx in range(steps_this_epoch):
             try:
                 inputs_x, targets_x, index_x = next(labeled_iter)
-            except:
+            except StopIteration:
                 labeled_iter = iter(labeled_trainloader)
                 inputs_x, targets_x, index_x = next(labeled_iter)
 
-            try:
-                (inputs_u_w, inputs_u_s), gt_u, index_u = next(unlabeled_iter)
-            except:
-                unlabeled_iter = iter(unlabeled_trainloader)
-                (inputs_u_w, inputs_u_s), gt_u, index_u = next(unlabeled_iter)
-            
+            if unlabeled_iter is not None:
+                try:
+                    (inputs_u_w, inputs_u_s), _, _ = next(unlabeled_iter)
+                except StopIteration:
+                    unlabeled_iter = iter(unlabeled_trainloader)
+                    (inputs_u_w, inputs_u_s), _, _ = next(unlabeled_iter)
+
             try:
                 inputs_r, gt_u_r, index_u_r = next(rotnet_iter)
-            except:
+            except StopIteration:
                 rotnet_iter = iter(udst_rotnet_loader)
                 inputs_r, gt_u_r, index_u_r = next(rotnet_iter)
 
@@ -337,39 +339,43 @@ def train_stage2(args, labeled_trainloader, unlabeled_trainloader, val_loader, t
 
             data_time.update(time.time() - end)
             
-            batch_size = inputs_x.shape[0]
-            inputs = torch.cat((inputs_x, inputs_u_w, inputs_u_s)).to(args.device)
             targets_x = targets_x.to(args.device)
-
-            logits, feats = model(inputs, output_feats=True)
-
-            logits_x = logits[:batch_size]
-            logits_u_w, logits_u_s = logits[batch_size:].chunk(2)
-            feats_x ,feats_x_aug = feats[batch_size:].chunk(2)
-            proj = cons_proj(feats_x)
-            proj_aug = cons_proj(feats_x_aug)
-            Lcon = F.mse_loss(proj, proj_aug)
-
-            # Cross Entropy Loss for Labeled Data
-            Lx = F.cross_entropy(logits_x, targets_x, reduction='mean')
-            # consistency constraint loss for unlabeled data
-            T = 0.4
-            p_cutoff = 0.8
-            logits_tgt = logits_u_w / T
-            probs_u_w = torch.softmax(logits_u_w, dim=1)
-            loss_mask = probs_u_w.max(-1)[0].ge(p_cutoff)
-            delta = F.mse_loss(proj, proj_aug, reduction='none').mean(dim=1)
-            delta_hat = (delta - delta.min()) / (delta.max() - delta.min() + 1e-8)
-            weights = 1 - delta_hat
-
-            if loss_mask.sum() == 0:
-                Lu = torch.zeros(1, dtype=torch.float).to(args.device)
+            if unlabeled_iter is None:
+                logits_x = model(inputs_x.to(args.device))
+                Lu = Lcon = logits_x.new_zeros(())
             else:
-                kl_losses = F.kl_div(
-                    torch.log_softmax(logits_u_s[loss_mask], -1),
-                    torch.softmax(logits_tgt[loss_mask].detach().data, -1),
-                    reduction='none').sum(dim=1)
-                Lu = (weights[loss_mask] * kl_losses).mean()
+                batch_size = inputs_x.shape[0]
+                inputs = torch.cat((inputs_x, inputs_u_w, inputs_u_s)).to(args.device)
+
+                logits, feats = model(inputs, output_feats=True)
+
+                logits_x = logits[:batch_size]
+                logits_u_w, logits_u_s = logits[batch_size:].chunk(2)
+                feats_u_w, feats_u_s = feats[batch_size:].chunk(2)
+                proj = cons_proj(feats_u_w)
+                proj_aug = cons_proj(feats_u_s)
+                Lcon = F.mse_loss(proj, proj_aug)
+
+                # consistency constraint loss for unlabeled data
+                T = 0.4
+                p_cutoff = 0.8
+                logits_tgt = logits_u_w / T
+                probs_u_w = torch.softmax(logits_u_w, dim=1)
+                loss_mask = probs_u_w.max(-1)[0].ge(p_cutoff)
+                delta = F.mse_loss(proj, proj_aug, reduction='none').mean(dim=1)
+                delta_hat = (delta - delta.min()) / (delta.max() - delta.min() + 1e-8)
+                weights = 1 - delta_hat
+
+                if loss_mask.sum() == 0:
+                    Lu = torch.zeros(1, dtype=torch.float).to(args.device)
+                else:
+                    kl_losses = F.kl_div(
+                        torch.log_softmax(logits_u_s[loss_mask], -1),
+                        torch.softmax(logits_tgt[loss_mask].detach().data, -1),
+                        reduction='none').sum(dim=1)
+                    Lu = (weights[loss_mask] * kl_losses).mean()
+
+            Lx = F.cross_entropy(logits_x, targets_x, reduction='mean')
 
             # Cross Entropy Loss for Rotation Recognition
             inputs_r = inputs_r.to(args.device)
@@ -501,12 +507,13 @@ def test(args, test_loader, model, epoch):
     return losses.avg, top1.avg
 
 
-def filter_ood(args, loader, model,cons_proj):
+def filter_ood(args, loader, model, cons_proj):
     """
     use representation consistency to filter OOD samples
     """
     # switch to evaluate mode
     model.eval()
+    cons_proj.eval()
     matching_scores = []
     targets = []
     idxs = []
