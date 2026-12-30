@@ -104,10 +104,10 @@ def main():
                         help='pseudo label temperature')
     parser.add_argument('--threshold', default=0.95, type=float,
                         help='pseudo label threshold')
-    parser.add_argument('--out', default='result',
+    parser.add_argument('--out', default='result/stage2',
                         help='directory to output the result')
-    parser.add_argument('--resume', default='', type=str,
-                        help='path to latest checkpoint (default: none)')
+    parser.add_argument('--resume', required=True,
+                        help='path to the Stage 1 checkpoint')
     parser.add_argument('--seed', default=None, type=int,
                         help="random seed")
     parser.add_argument("--amp", action="store_true")
@@ -126,6 +126,30 @@ def main():
     args = parser.parse_args()
     if args.filter_every_epoch <= 0 or args.mu <= 0:
         parser.error('--filter-every-epoch and --mu must be positive')
+
+    if not os.path.isfile(args.resume):
+        parser.error(f'Stage 1 checkpoint not found: {args.resume}')
+    output_path = os.path.join(args.out, 'checkpoint.pth.tar')
+    if os.path.exists(output_path) and os.path.samefile(args.resume, output_path):
+        parser.error('Use a different --out to avoid overwriting the Stage 1 checkpoint.')
+
+    checkpoint = torch.load(args.resume, map_location='cpu', weights_only=True)
+    required_keys = {'model_state_dict', 'rotnet_state_dict', 'rot_proj_state_dict', 'cons_proj_state_dict'}
+    if not isinstance(checkpoint, dict) or not required_keys.issubset(checkpoint):
+        parser.error('Invalid Stage 1 checkpoint: missing model or projection weights.')
+    if checkpoint.get('stage', 1) != 1:
+        parser.error('--resume must point to a Stage 1 checkpoint.')
+    if checkpoint.get('dataset', args.dataset) != args.dataset:
+        parser.error('The Stage 1 dataset does not match --dataset.')
+    if checkpoint.get('mismatch_ratio', args.mismatch_ratio) != args.mismatch_ratio:
+        parser.error('The Stage 1 split does not match --mismatch-ratio.')
+
+    dataset_kwargs = {}
+    if args.dataset == 'tinyimagenet':
+        split = checkpoint.get('tinyimagenet_split')
+        if not isinstance(split, dict) or not split.get('labeled') or not split.get('unlabeled'):
+            parser.error('The Stage 1 checkpoint must contain the TinyImageNet training split.')
+        dataset_kwargs['split'] = split
 
     if args.seed is not None:
         set_seed(args)
@@ -191,7 +215,7 @@ def main():
         return model, rotnet_head, rot_proj, cons_proj
 
     labeled_dataset, unlabeled_dataset, val_dataset, test_dataset = DATASET_GETTERS_MISMATCH[args.dataset](
-        args, args.data_root)
+        args, args.data_root, **dataset_kwargs)
 
     udst_rotnet = deepcopy(unlabeled_dataset)
     udst_rotnet.transform = labeled_dataset.transform
@@ -233,22 +257,17 @@ def main():
     model, rotnet_head, rot_proj, cons_proj = create_model(args)
     model, rotnet_head, rot_proj, cons_proj = model.to(args.device), rotnet_head.to(args.device), rot_proj.to(args.device), cons_proj.to(args.device)
 
-    # Initialize EMA
+    model.load_state_dict(checkpoint['model_state_dict'])
+    rotnet_head.load_state_dict(checkpoint['rotnet_state_dict'])
+    rot_proj.load_state_dict(checkpoint['rot_proj_state_dict'])
+    cons_proj.load_state_dict(checkpoint['cons_proj_state_dict'])
     ema_model = None
     if args.use_ema:
         ema_model = ModelEMA(args, model, args.ema_decay)
-
-    # Load Stage1 checkpoint if provided
-    if args.resume and os.path.isfile(args.resume):
-        logger.info("==> Loading Stage1 checkpoint..")
-        checkpoint = torch.load(args.resume)
-        model.load_state_dict(checkpoint['model_state_dict'])
-        rotnet_head.load_state_dict(checkpoint['rotnet_state_dict'])
-        rot_proj.load_state_dict(checkpoint['rot_proj_state_dict'])
-        cons_proj.load_state_dict(checkpoint['cons_proj_state_dict'])
-        if args.use_ema and 'ema_state_dict' in checkpoint and checkpoint['ema_state_dict'] is not None:
+        if checkpoint.get('ema_state_dict') is not None:
             ema_model.ema.load_state_dict(checkpoint['ema_state_dict'])
-        logger.info("==> Stage1 checkpoint loaded successfully")
+    del checkpoint
+    logger.info("Loaded Stage 1 checkpoint from %s", args.resume)
 
     train_stage2(args, labeled_trainloader, val_loader, test_loader,
                  udst_rotnet_loader, udst_eval_loader, unlabeled_dataset,
@@ -373,7 +392,7 @@ def train_stage2(args, labeled_trainloader, val_loader, test_loader,
                         torch.log_softmax(logits_u_s[loss_mask], -1),
                         torch.softmax(logits_tgt[loss_mask].detach().data, -1),
                         reduction='none').sum(dim=1)
-                    Lu = (weights[loss_mask] * kl_losses).mean()
+                    Lu = (weights[loss_mask] * kl_losses).sum() / weights.size(0)
 
             Lx = F.cross_entropy(logits_x, targets_x, reduction='mean')
 
@@ -440,6 +459,9 @@ def train_stage2(args, labeled_trainloader, val_loader, test_loader,
 
         model_to_save = model.module if hasattr(model, "module") else model
         save_checkpoint({
+            'stage': 2,
+            'dataset': args.dataset,
+            'mismatch_ratio': args.mismatch_ratio,
             'epoch': epoch + 1,
             'model_state_dict': model_to_save.state_dict(),
             'ema_state_dict': ema_model.ema.state_dict() if (args.use_ema and ema_model is not None) else None,

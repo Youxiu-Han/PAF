@@ -100,7 +100,7 @@ def main():
                         help='pseudo label temperature')
     parser.add_argument('--threshold', default=0.95, type=float,
                         help='pseudo label threshold')
-    parser.add_argument('--out', default='result',
+    parser.add_argument('--out', default='result/stage1',
                         help='directory to output the result')
     parser.add_argument('--resume', default='', type=str,
                         help='path to latest checkpoint (default: none)')
@@ -226,6 +226,17 @@ def main():
 def train_stage1(args, labeled_trainloader, unlabeled_trainloader, val_loader, test_loader,
                  model, rotnet_head, cons_proj, rot_proj, ema_model):
 
+
+    checkpoint_meta = {
+        'stage': 1,
+        'dataset': args.dataset,
+        'mismatch_ratio': args.mismatch_ratio,
+    }
+    if args.dataset == 'tinyimagenet':
+        checkpoint_meta['tinyimagenet_split'] = {
+            'labeled': labeled_trainloader.dataset.samples_for_checkpoint(),
+            'unlabeled': unlabeled_trainloader.dataset.samples_for_checkpoint(),
+        }
 
     val_accs = []
     test_accs = []
@@ -355,7 +366,10 @@ def train_stage1(args, labeled_trainloader, unlabeled_trainloader, val_loader, t
         args.writer.add_scalar('val/2.val_loss', val_loss, epoch)
 
         model_to_save = model.module if hasattr(model, "module") else model
+        scheduler_state = scheduler.state_dict()
+        scheduler_state['milestones'] = dict(scheduler_state['milestones'])
         save_checkpoint({
+            **checkpoint_meta,
             'epoch': epoch + 1,
             'model_state_dict': model_to_save.state_dict(),
             'ema_state_dict': ema_model.ema.state_dict() if (args.use_ema and ema_model is not None) else None,
@@ -364,7 +378,7 @@ def train_stage1(args, labeled_trainloader, unlabeled_trainloader, val_loader, t
             'cons_proj_state_dict': cons_proj.state_dict(),
             'acc': test_acc,
             'optimizer': optimizer.state_dict(),
-            'scheduler': scheduler.state_dict(),
+            'scheduler': scheduler_state,
         }, args.out)
 
         test_accs.append(test_acc)

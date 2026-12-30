@@ -2,6 +2,7 @@ import logging
 import math
 import os
 import random
+from collections import Counter
 import numpy as np
 from PIL import Image
 from torchvision import datasets
@@ -276,58 +277,57 @@ class TinyImageFolderSS(data.Dataset):
     def __len__(self):
         return len(self.imgs)
 
-def get_tinyimagenet(args, root_path):
+    def samples_for_checkpoint(self):
+        return list(zip(self.imgs, self.labels.tolist()))
 
+
+def _tinyimagenet_train_split(txt_file, num_classes, mismatch_ratio, split):
+    with open(txt_file) as f:
+        samples = [(path, int(label)) for path, label in
+                   (line.rsplit(maxsplit=1) for line in f if line.strip())]
+
+    total_classes = 200
+    num_unlabeled = 40000
+    id_per_class = int(num_unlabeled * (1.0 - mismatch_ratio)) // num_classes
+    ood_per_class = (num_unlabeled - id_per_class * num_classes) // (total_classes - num_classes)
+    labeled_counts = {i: 100 for i in range(num_classes)}
+    unlabeled_counts = {i: id_per_class if i < num_classes else ood_per_class
+                        for i in range(total_classes)}
+
+    if split is None:
+        random.shuffle(samples)
+        by_class = [[] for _ in range(total_classes)]
+        for sample in samples:
+            by_class[sample[1]].append(sample)
+        labeled, unlabeled = [], []
+        for i, group in enumerate(by_class):
+            start = labeled_counts.get(i, 0)
+            labeled.extend(group[:start])
+            unlabeled.extend(group[start:start + unlabeled_counts[i]])
+    else:
+        labeled, unlabeled = split['labeled'], split['unlabeled']
+        if not set(samples).issuperset(labeled + unlabeled):
+            raise ValueError('Stage 1 samples or labels do not match train_all.txt.')
+
+    for group, counts in ((labeled, labeled_counts), (unlabeled, unlabeled_counts)):
+        if Counter(label for _, label in group) != Counter(counts):
+            raise ValueError('Unexpected class counts in the TinyImageNet training split.')
+    if len({path for path, _ in labeled + unlabeled}) != len(labeled) + len(unlabeled):
+        raise ValueError('Duplicate images in the TinyImageNet training split.')
+    return labeled, unlabeled
+
+
+def get_tinyimagenet(args, root_path, split=None):
     mean = normal_mean
     std = normal_std
-    all_classes = 200
     args.num_classes = 100
-    
-    labeled_per_class = 100
-    unlabeled_number = 40000
-    mismatch_ratio = args.mismatch_ratio if hasattr(args, 'mismatch_ratio') else 0.3
-    
-
-    unlabel_number_per_id_class = int(unlabeled_number * (1.0 - mismatch_ratio)) // args.num_classes
-    n_unlabels_shift = (unlabeled_number - (unlabel_number_per_id_class * args.num_classes)) // \
-                       (all_classes - args.num_classes)
-    
-
+    mismatch_ratio = getattr(args, 'mismatch_ratio', 0.3)
     txt_file = os.path.join(root_path, "tiny-imagenet/train_all.txt")
     val_txt_file = os.path.join(root_path, "tiny-imagenet/val_all.txt")
-    
-
-    if not os.path.exists(txt_file):
-        raise FileNotFoundError(f"TinyImageNet train file not found: {txt_file}")
-    
-    labeled_idxs = []
-    labeled_labs = []
-    unlabeled_idxs = []
-    unlabeled_labs = []
-    
-    new_anno = [[] for i in range(all_classes)]
-    with open(txt_file,'r') as f:
-        annos = [[line.split(' ')[0], int(line.split(' ')[1])] for line in f.readlines()]
-    random.shuffle(annos)
-    for anno in annos:
-        new_anno[anno[1]].append(anno[0])
-    
-
-    for i in range(args.num_classes):
-        labeled_idxs += new_anno[i][:labeled_per_class]
-        labeled_labs += [i for j in range(labeled_per_class)]
-    
-    for i in range(args.num_classes):
-        unlabeled_idxs += new_anno[i][labeled_per_class:labeled_per_class+unlabel_number_per_id_class]
-        unlabeled_labs += [i for j in range(unlabel_number_per_id_class)]
-    
-    for i in range(args.num_classes, all_classes):
-        unlabeled_idxs += new_anno[i][:n_unlabels_shift]
-        unlabeled_labs += [i for j in range(n_unlabels_shift)]
-    
-    del annos
-    del new_anno
-    
+    labeled, unlabeled = _tinyimagenet_train_split(
+        txt_file, args.num_classes, mismatch_ratio, split)
+    labeled_idxs, labeled_labs = zip(*labeled)
+    unlabeled_idxs, unlabeled_labs = zip(*unlabeled)
 
     val_idxs = []
     val_labs = []
